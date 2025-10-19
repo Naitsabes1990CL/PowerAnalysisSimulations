@@ -1,0 +1,21 @@
+# --- Core scientific stack ---
+# Use NumPy 1.26 on Python <3.12; NumPy 2.0 on Python >=3.12
+numpy==1.26.4; python_version < "3.12"
+numpy==2.0.2; python_version >= "3.12"
+
+# SciPy compatible with each NumPy line
+scipy==1.13.1; python_version < "3.12"
+scipy==1.14.1; python_version >= "3.12"
+
+# scikit-learn compatible with both tracks
+scikit-learn==1.5.1
+
+# Pandas works on both tracks
+pandas==2.2.2
+
+# Plotting
+matplotlib==3.9.2
+seaborn==0.13.2
+
+# Data I/O
+pyarrow==17.0.0

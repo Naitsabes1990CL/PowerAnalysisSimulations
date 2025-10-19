@@ -1,0 +1,11 @@
+Activate .venv and install ipykernel: 
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    pip install -r requirements.txt  
+
+pip install ipykernel
+
+
+Register the venv as a Jupyter kernel:
+
+python -m ipykernel install --user --name mcpoweranalysis-venv --display-name "Python (mcpoweranalysis .venv)"
