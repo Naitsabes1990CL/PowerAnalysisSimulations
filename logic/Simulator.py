@@ -332,3 +332,229 @@ class DistSimLab:
         plt.legend()
         plt.tight_layout()
         plt.show()
+
+    def power_vs_effect(
+        self,
+        generator,
+        n: int,
+        sims: int,
+        mu1: float,
+        sd1: float,
+        sd2: float,
+        effect_grid,
+        *,
+        alpha: float = 0.05,
+        target: float = 0.80,
+        effect_mode: str = "additive",
+        gen_kwargs: Optional[dict] = None,
+        plot: bool = True,
+        ax=None,
+        label: Optional[str] = None,
+    ):
+        """
+        Power as a function of the difference in means between groups (alt hypothesis),
+        holding sample size n fixed.
+
+        Parameters
+        ----------
+        generator : callable
+            One of the lab's generators (e.g. self.gen_lognormal / self.gen_zi_lognormal / self.gen_zip).
+        n : int
+            Sample size per group.
+        sims : int
+            Number of simulated replications per effect value.
+        mu1 : float
+            Baseline mean for control.
+        sd1, sd2 : float
+            Overall SDs (linear space). For ZI families these are *overall* SDs.
+        effect_grid : iterable[float]
+            Grid of effect sizes to test. Meaning depends on `effect_mode`.
+        alpha : float
+            Size of the ATE test (two-sided).
+        target : float
+            Target power (default 0.80). Dashed line drawn at 1 - target for β.
+        effect_mode : {"additive","ratio"}
+            - "additive": sets mu2 = mu1 + delta
+            - "ratio":    sets mu2 = mu1 * delta  (delta > 0)
+        gen_kwargs : dict
+            Extra kwargs passed to generator (e.g., {'pi1':0.2, 'pi2':0.2}).
+        plot : bool
+            If True, plot Type II error (1 - power) vs effect.
+        ax : matplotlib Axes
+            Optional axes to draw on.
+        label : str
+            Optional label for legend.
+
+        Returns
+        -------
+        dict with:
+            'effect' (np.ndarray), 'power' (np.ndarray),
+            'type2' (np.ndarray), 'alpha', 'target'
+        """
+
+
+        gen_kwargs = gen_kwargs or {}
+        effects = np.asarray(list(effect_grid), dtype=float)
+        powers = []
+
+        for eff in effects:
+            if effect_mode == "additive":
+                mu2 = mu1 + eff
+            elif effect_mode == "ratio":
+                if eff <= 0:
+                    raise ValueError("For effect_mode='ratio', effect values must be > 0.")
+                mu2 = mu1 * eff
+            else:
+                raise ValueError("effect_mode must be 'additive' or 'ratio'.")
+
+
+            pairs = self.simulate_pairs(
+                generator=generator,
+                sims=sims, n=n,
+                mu1=mu1, sd1=sd1, mu2=mu2, sd2=sd2,
+                **gen_kwargs
+            )
+            pwr = self.reject_rate_ate_from_samples(pairs, alpha=alpha)
+            powers.append(pwr)
+
+        powers = np.asarray(powers)
+        type2 = 1.0 - powers  # β
+
+        if effect_mode == 'additive':
+            pass
+        elif effect_mode=='ratio':
+            effects = effects - 1
+        if plot:
+            if ax is None:
+                _, ax = plt.subplots(figsize=(12, 6))
+            ax.plot(effects, powers, marker="o", linewidth=1.5,
+                    label=label or f"{generator.__name__} (n={n})")
+            ax.axhline(target, linestyle="--", linewidth=1.25, label=f"Beta={target:.2f}")
+            ax.set_xlabel("Effect size (difference in means)" if effect_mode=="additive"
+                          else "Effect ratio (lift)")
+            ax.set_ylabel("Power")
+            ax.set_title(f"Power vs effect (alpha={alpha:.2f}, n={n})")
+            #ax.set_ylim(0, 1)
+            ax.grid(True, alpha=0.25)
+            ax.legend()
+            plt.tight_layout()
+
+            
+
+        return {
+            "effect": effects,
+            "power": powers,
+            "type2": type2,
+            "alpha": float(alpha),
+            "target": float(target),
+        }
+
+
+    def min_n_for_power(
+        self,
+        generator,
+        sims: int,
+        mu1: float,
+        sd1: float,
+        mu2: float,
+        sd2: float,
+        n_grid,
+        *,
+        alpha: float = 0.05,
+        target: float = 0.80,
+        gen_kwargs: Optional[dict] = None,
+        plot: bool = True,
+        ax=None,
+        label: Optional[str] = None,
+    ):
+        """
+        Smallest sample size per group that achieves target power for a fixed alternative.
+
+        Parameters
+        ----------
+        generator : callable
+            One of the lab's generators.
+        sims : int
+            Replications per n.
+        mu1, sd1, mu2, sd2 : float
+            Parameters defining the alternative (μ2 ≠ μ1) and dispersions.
+        n_grid : iterable[int] or tuple
+            If iterable: e.g., range(10, 201, 10). If tuple(len 2 or 3): (start, stop[, step]).
+        alpha : float
+            Size of the test (two-sided).
+        target : float
+            Target power (default 0.80).
+        gen_kwargs : dict
+            Extra kwargs for generator (e.g., {'pi1':0.2, 'pi2':0.2}).
+        plot : bool
+            If True, plot power vs n and mark n*.
+        ax : matplotlib Axes
+            Optional axes to draw on.
+        label : str
+            Optional label for legend.
+
+        Returns
+        -------
+        dict with:
+          'n' (np.ndarray), 'power' (np.ndarray),
+          'alpha', 'target', 'n_star' (int or None)
+        """
+
+
+        # Normalize n_grid to a list of ints
+        if isinstance(n_grid, tuple):
+            if len(n_grid) == 2:
+                n_vals = list(range(n_grid[0], n_grid[1]))
+            elif len(n_grid) == 3:
+                n_vals = list(range(n_grid[0], n_grid[1], n_grid[2]))
+            else:
+                raise ValueError("n_grid tuple must be (start, stop) or (start, stop, step).")
+        else:
+            n_vals = list(n_grid)
+
+        gen_kwargs = gen_kwargs or {}
+        powers = []
+
+        for n in n_vals:
+            pairs = self.simulate_pairs(
+                generator=generator,
+                sims=sims, n=n,
+                mu1=mu1, sd1=sd1, mu2=mu2, sd2=sd2,
+                **gen_kwargs
+            )
+            pwr = self.reject_rate_ate_from_samples(pairs, alpha=alpha)
+            powers.append(pwr)
+
+        powers = np.asarray(powers)
+        n_star = None
+        for n, p in zip(n_vals, powers):
+            if p >= target:
+                n_star = n
+                break
+
+        if plot:
+            if ax is None:
+                _, ax = plt.subplots(figsize=(12, 6))
+            ax.plot(n_vals, powers, marker="o", linewidth=1.5,
+                    label=label or generator.__name__)
+            ax.axhline(target, linestyle="--", linewidth=1.25, label=f"Power target = {target:.2f}")
+            if n_star is not None:
+                ax.axvline(n_star, linestyle=":", linewidth=1)
+                ax.scatter([n_star], [powers[n_vals.index(n_star)]], zorder=3)
+                ax.text(n_star, target, f"  n*={n_star}", va="bottom", ha="left")
+            ax.set_xlabel("Sample size per group (n)")
+            ax.set_ylabel(f"Power (alpha={alpha:.2f})")
+            ax.set_title("Power vs sample size")
+            #ax.set_ylim(0, 1)
+            ax.grid(True, alpha=0.25)
+            ax.legend()
+            plt.tight_layout()
+
+        return {
+            "n": np.asarray(n_vals, dtype=int),
+            "power": powers,
+            "alpha": float(alpha),
+            "target": float(target),
+            "n_star": n_star,
+        }
+
