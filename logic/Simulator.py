@@ -1,34 +1,37 @@
-
-# distsim_lab.py
-
 from __future__ import annotations
+
 import numpy as np
 import statsmodels.api as sm
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
 import seaborn as sns
-sns.set_theme(style="whitegrid")
-plt.style.use('fivethirtyeight')
 
 ArrayLike = Union[np.ndarray, Sequence[float]]
+_EPS = 1e-12
+
+sns.set_theme(style="whitegrid")
 
 
 class DistSimLab:
     """
     Ad-hoc lab for:
       • Simulating paired samples (treatment, control) from
-        Lognormal, Zero-Inflated Lognormal (ZI-LN), and Zero-Inflated Poisson (ZIP)
-        using a UNIFIED interface with (mu, sd) in linear space.
-      • Computing rejection rate of the ATE via OLS:
-           y = b0 + b1 * T + e      (FIRST sample is treatment: T=1)
-      • Visualizing pre-generated samples (Histogram, ECDF, KDE).
+        LogNormal (LN), Hurdle-LogNormal (HLN), Zero-Inflated LogNormal (ZILN),
+        Zero-Inflated Poisson (ZIP), Hurdle-Poisson (HP),
+        Zero-Inflated Gamma (ZIG), Zero-Inflated Beta (ZIB)
+        using a UNIFIED interface with overall (mu, sd) in linear space.
+      • OLS ATE test (difference in means), power curves, min-n scans.
+      • Quick visualization: hist/ECDF/KDE.
 
     Notes
     -----
-    - Generators accept (n, mu1, sd1, mu2, sd2) and optional zero probs pi1, pi2.
-    - You can reuse the same samples across analyses to avoid re-simulation.
-    - OLS-based ATE test is algebraically equivalent to a 2-sample difference in means.
+    - Generators accept (n, mu1, sd1, mu2, sd2) in linear space.
+    - For zero/hurdle families pass:
+        ZILN/ZIG/ZIB: pi1, pi2  (zero probabilities; if omitted some have defaults)
+        HLN:          ppos1, ppos2 (Pr[X>0]) — REQUIRED
+        ZIP/HP:       pi1/pi2 or ppos1/ppos2 optional; can be inferred heuristically
+    - OLS ATE is equivalent to a 2-sample difference in means test.
     """
 
     # ---------- construction ----------
@@ -36,15 +39,11 @@ class DistSimLab:
         self.rng = np.random.default_rng(seed)
 
     # ---------- static helpers: parameter conversions ----------
-
     @staticmethod
     def _ln_params_from_mean_sd(mean: float, sd: float) -> Tuple[float, float]:
-        """
-        Given linear-space mean and sd of a Lognormal, return (mu_log, sigma_log)
-        for the underlying Normal distribution.
-        """
+        """Map linear-space (m,s) to LogNormal (mu_log, sigma_log)."""
         if mean <= 0:
-            raise ValueError("Lognormal requires mean > 0.")
+            raise ValueError("LogNormal requires mean > 0.")
         if sd <= 0:
             sigma2 = 1e-12
             mu_log = np.log(mean) - 0.5 * sigma2
@@ -53,122 +52,294 @@ class DistSimLab:
         mu_log = np.log(mean) - 0.5 * sigma2
         return mu_log, np.sqrt(sigma2)
 
+    # ----- General mixture moment inversion (used by multiple families) -----
     @staticmethod
-    def _ziln_params_from_overall(mean: float, sd: float, pi: float) -> Tuple[float, float]:
+    def _pos_moments_from_overall(mean: float, sd: float, one_minus_pi: float) -> Tuple[float, float]:
         """
-        For ZI-Lognormal mixture:
-          X = 0 w.p. pi;  X ~ Lognormal(mu_log, sigma_log^2) w.p. 1-pi
-        Given overall mean and sd (linear space) and zero prob pi, solve
-        the positive-part Lognormal parameters (mu_log, sigma_log).
+        For mixture with point mass at zero (prob pi = 1 - one_minus_pi) and a positive part:
+            m = (1-pi)*mu_pos
+            v = (1-pi)*(var_pos + mu_pos^2) - m^2
+        => mu_pos = m/(1-pi)
+           var_pos = [ v - m^2 * pi/(1-pi) ] / (1-pi)
         """
-        if not (0 <= pi < 1):
-            raise ValueError("pi must be in [0, 1).")
         m = float(mean)
         v = float(sd) ** 2
-        if m <= 0:
-            m_pos = 1e-8
-            sigma2 = 1e-12
-            mu_log = np.log(m_pos) - 0.5 * sigma2
-            return mu_log, np.sqrt(sigma2)
+        om = max(_EPS, one_minus_pi)
+        if m <= 0.0:
+            return _EPS, _EPS
+        mu_pos = m / om
+        var_pos = (v - (m * m) * ((1 - om) / om)) / om
+        return mu_pos, max(var_pos, _EPS)
 
-        m_pos = m / max(1e-12, (1 - pi))
-        v_pos = (v - (m**2) * (pi / max(1e-12, (1 - pi)))) / max(1e-12, (1 - pi))
-        if v_pos <= 0:
-            v_pos = 1e-12
-
-        sigma2 = np.log(1.0 + v_pos / (m_pos**2))
-        mu_log = np.log(m_pos) - 0.5 * sigma2
-        return mu_log, np.sqrt(max(1e-12, sigma2))
+    # ----- ZILN (zero-inflated lognormal) -----
+    @staticmethod
+    def _ziln_params_from_overall(mean: float, sd: float, pi: float) -> Tuple[float, float]:
+        if not (0.0 <= pi < 1.0):
+            raise ValueError("pi must be in [0, 1).")
+        mu_pos, var_pos = DistSimLab._pos_moments_from_overall(mean, sd, 1.0 - pi)
+        sigma2_log = float(np.log(1.0 + var_pos / (mu_pos * mu_pos)))
+        sigma2_log = max(sigma2_log, _EPS)
+        mu_log = float(np.log(mu_pos) - 0.5 * sigma2_log)
+        return mu_log, np.sqrt(sigma2_log)
 
     @staticmethod
+    def rziln(n: int, pi: float, mu_log: float, sigma_log: float,
+              rng: np.random.Generator | None = None) -> np.ndarray:
+        rng = np.random.default_rng() if rng is None else rng
+        is_zero = rng.binomial(1, pi, size=n).astype(bool)
+        y = rng.lognormal(mean=mu_log, sigma=sigma_log, size=n)
+        y[is_zero] = 0.0
+        return y
+
+    # ----- ZIP (zero-inflated Poisson) -----
+    @staticmethod
     def _zip_params_from_mean_sd(mean: float, sd: float) -> Tuple[float, float]:
-        """
-        For ZIP:
-          X = 0 w.p. pi;  X ~ Poisson(lambda) w.p. 1-pi
-        Overall mean m = (1-pi) * λ
-        Overall var  v = m + (pi * m^2) / (1 - pi)
-        Solve pi from m and v, then λ.
-        If v ≤ m (no overdispersion), return (pi=0, λ=m).
-        """
         m = float(mean)
         v = float(sd) ** 2
         if m < 0:
-            raise ValueError("Poisson family requires mean ≥ 0.")
-        if v <= m or m == 0:
+            raise ValueError("Poisson requires mean ≥ 0.")
+        if m == 0.0:
+            return 0.0, 0.0
+        if v <= m + 1e-10:
             return 0.0, m
-
-        denom = (m**2 + v - m)
-        if denom <= 0:
+        denom = (m * m + v - m)
+        if denom <= _EPS:
             return 0.0, m
         pi = (v - m) / denom
-        pi = min(max(pi, 0.0), 0.95)
-        lam = m / max(1e-12, (1 - pi))
+        pi = float(np.clip(pi, 0.0, 0.999999))
+        lam = m / max(_EPS, (1.0 - pi))
         return pi, lam
 
-    # ---------- generators with a unified signature ----------
+    @staticmethod
+    def rzip(n: int, pi: float, lam: float,
+             rng: np.random.Generator | None = None) -> np.ndarray:
+        rng = np.random.default_rng() if rng is None else rng
+        is_zero = rng.binomial(1, pi, size=n).astype(bool)
+        y = rng.poisson(lam=lam, size=n)
+        y[is_zero] = 0
+        return y
 
+    # ----- HLN (hurdle lognormal) -----
+    @staticmethod
+    def _hln_params_from_overall(mean: float, sd: float, p_pos: float) -> Tuple[float, float]:
+        if not (0.0 < p_pos <= 1.0):
+            raise ValueError("p_pos must be in (0, 1].")
+        m = float(mean)
+        v = float(sd) ** 2
+        if m <= 0.0:
+            sigma2_log = _EPS
+            mu_log = np.log(_EPS) - 0.5 * sigma2_log
+            return mu_log, np.sqrt(sigma2_log)
+        mu_pos = m / max(_EPS, p_pos)
+        var_pos = (v - p_pos * (1.0 - p_pos) * mu_pos ** 2) / max(_EPS, p_pos)
+        var_pos = max(var_pos, _EPS)
+        sigma2_log = np.log(1.0 + var_pos / (mu_pos ** 2))
+        mu_log = np.log(mu_pos) - 0.5 * sigma2_log
+        return mu_log, np.sqrt(sigma2_log)
+
+    @staticmethod
+    def rhln(n: int, p_pos: float, mu_log: float, sigma_log: float,
+             rng: np.random.Generator | None = None) -> np.ndarray:
+        rng = np.random.default_rng() if rng is None else rng
+        is_pos = rng.binomial(1, p_pos, size=n).astype(bool)
+        y = rng.lognormal(mean=mu_log, sigma=sigma_log, size=n)
+        y[~is_pos] = 0.0
+        return y
+
+    # ----- HP (hurdle Poisson) - heuristic inversion -----
+    @staticmethod
+    def _hp_params_from_mean_sd(mean: float, sd: float) -> Tuple[float, float]:
+        m = float(mean)
+        if m <= 0.0:
+            return 0.0, 0.0
+        lam = max(_EPS, m)
+        for _ in range(6):
+            p_pos = 1.0 - np.exp(-lam)
+            lam = m / max(_EPS, p_pos)
+        p_pos = 1.0 - np.exp(-lam)
+        return p_pos, lam
+
+    @staticmethod
+    def rhp(n: int, p_pos: float, lam: float,
+            rng: np.random.Generator | None = None) -> np.ndarray:
+        rng = np.random.default_rng() if rng is None else rng
+        is_pos = rng.binomial(1, p_pos, size=n).astype(bool)
+        y = rng.poisson(lam=lam, size=n)
+        y[~is_pos] = 0
+        return y
+
+    # ----- NEW: ZIG (zero-inflated gamma) -----
+    @staticmethod
+    def _zig_params_from_overall(mean: float, sd: float, pi: float) -> Tuple[float, float]:
+        """
+        Solve positive-part Gamma(shape=k, scale=theta) from overall (mean, sd, pi)
+        using mixture moments: compute (mu_pos, var_pos) then k = mu^2/var, theta = var/mu.
+        """
+        if not (0.0 <= pi < 1.0):
+            raise ValueError("pi must be in [0, 1).")
+        mu_pos, var_pos = DistSimLab._pos_moments_from_overall(mean, sd, 1.0 - pi)
+        k = max(_EPS, (mu_pos * mu_pos) / var_pos)
+        theta = max(_EPS, var_pos / mu_pos)
+        return k, theta
+
+    @staticmethod
+    def rzig(n: int, pi: float, k: float, theta: float,
+             rng: np.random.Generator | None = None) -> np.ndarray:
+        """ZIG: zeros with prob pi; else Gamma(k, theta)."""
+        rng = np.random.default_rng() if rng is None else rng
+        is_zero = rng.binomial(1, pi, size=n).astype(bool)
+        y = rng.gamma(shape=k, scale=theta, size=n)
+        y[is_zero] = 0.0
+        return y
+
+    # ----- NEW: ZIB (zero-inflated beta) -----
+    @staticmethod
+    def _zib_params_from_overall(mean: float, sd: float, pi: float) -> Tuple[float, float]:
+        """
+        Solve positive-part Beta(alpha, beta) from overall (mean, sd, pi).
+        Steps: (mu_pos, var_pos) via mixture; then
+               alpha = mu*(mu*(1-mu)/var - 1), beta = (1-mu)*(mu*(1-mu)/var - 1).
+        Clamp to small positives for stability.
+        """
+        if not (0.0 <= pi < 1.0):
+            raise ValueError("pi must be in [0, 1).")
+        if not (0.0 <= mean <= 1.0):
+            # Overall mean must be in [0,1] for a Beta-based mixture
+            raise ValueError("ZIB overall mean must be in [0, 1].")
+        mu_pos, var_pos = DistSimLab._pos_moments_from_overall(mean, sd, 1.0 - pi)
+        mu_pos = float(np.clip(mu_pos, _EPS, 1 - _EPS))
+        var_pos = float(max(var_pos, _EPS))
+        # beta variance bound: var < mu(1-mu)
+        upper = mu_pos * (1 - mu_pos) - 1e-12
+        if var_pos >= upper:
+            var_pos = max(_EPS, 0.9 * upper)
+        t = (mu_pos * (1 - mu_pos)) / var_pos - 1.0
+        alpha = max(_EPS, mu_pos * t)
+        beta = max(_EPS, (1 - mu_pos) * t)
+        return alpha, beta
+
+    @staticmethod
+    def rzib(n: int, pi: float, alpha: float, beta: float,
+             rng: np.random.Generator | None = None) -> np.ndarray:
+        """ZIB: zeros with prob pi; else Beta(alpha, beta) on (0,1)."""
+        rng = np.random.default_rng() if rng is None else rng
+        is_zero = rng.binomial(1, pi, size=n).astype(bool)
+        y = rng.beta(a=alpha, b=beta, size=n)
+        y[is_zero] = 0.0
+        return y
+
+    # ---------- generators with a unified signature ----------
     def gen_lognormal(
-        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
-        pi1: Optional[float] = None, pi2: Optional[float] = None
+        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, **_
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Draw (x_treat, x_ctrl) from Lognormal with linear-space (mu, sd)."""
         m1, s1 = self._ln_params_from_mean_sd(mu1, sd1)
         m2, s2 = self._ln_params_from_mean_sd(mu2, sd2)
         x1 = self.rng.lognormal(mean=m1, sigma=s1, size=n)
         x2 = self.rng.lognormal(mean=m2, sigma=s2, size=n)
         return x1, x2
 
-    def gen_zi_lognormal(
+    def gen_ziln(
         self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
         pi1: float = 0.2, pi2: float = 0.2
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Draw (x_treat, x_ctrl) from Zero-Inflated Lognormal with overall (mu, sd)."""
         m1, s1 = self._ziln_params_from_overall(mu1, sd1, pi1)
         m2, s2 = self._ziln_params_from_overall(mu2, sd2, pi2)
+        x1 = self.rziln(n, pi1, m1, s1, rng=self.rng)
+        x2 = self.rziln(n, pi2, m2, s2, rng=self.rng)
+        return x1, x2
 
-        z1 = self.rng.lognormal(mean=m1, sigma=s1, size=n)
-        z2 = self.rng.lognormal(mean=m2, sigma=s2, size=n)
-
-        mask1 = self.rng.random(n) < pi1
-        mask2 = self.rng.random(n) < pi2
-
-        x1 = z1.copy()
-        x1[mask1] = 0.0
-
-        x2 = z2.copy()
-        x2[mask2] = 0.0
+    def gen_hln(
+        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
+        ppos1: float, ppos2: float
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        m1, s1 = self._hln_params_from_overall(mu1, sd1, ppos1)
+        m2, s2 = self._hln_params_from_overall(mu2, sd2, ppos2)
+        x1 = self.rhln(n, ppos1, m1, s1, rng=self.rng)
+        x2 = self.rhln(n, ppos2, m2, s2, rng=self.rng)
         return x1, x2
 
     def gen_zip(
         self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
         pi1: Optional[float] = None, pi2: Optional[float] = None
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Draw (x_treat, x_ctrl) from Zero-Inflated Poisson with overall (mu, sd)."""
         if pi1 is None:
             pi1, lam1 = self._zip_params_from_mean_sd(mu1, sd1)
         else:
-            lam1 = mu1 / max(1e-12, (1 - pi1))
-
+            lam1 = mu1 / max(_EPS, (1.0 - pi1))
         if pi2 is None:
             pi2, lam2 = self._zip_params_from_mean_sd(mu2, sd2)
         else:
-            lam2 = mu2 / max(1e-12, (1 - pi2))
-
-        z1 = self.rng.poisson(lam=lam1, size=n)
-        z2 = self.rng.poisson(lam=lam2, size=n)
-
-        mask1 = self.rng.random(n) < pi1
-        mask2 = self.rng.random(n) < pi2
-
-        x1 = z1.copy()
-        x1[mask1] = 0
-
-        x2 = z2.copy()
-        x2[mask2] = 0
+            lam2 = mu2 / max(_EPS, (1.0 - pi2))
+        x1 = self.rzip(n, pi1, lam1, rng=self.rng)
+        x2 = self.rzip(n, pi2, lam2, rng=self.rng)
         return x1, x2
 
-    # ---------- batch simulation (optional convenience) ----------
+    def gen_hp(
+        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
+        ppos1: Optional[float] = None, ppos2: Optional[float] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if ppos1 is None:
+            ppos1, lam1 = self._hp_params_from_mean_sd(mu1, sd1)
+        else:
+            lam1 = mu1 / max(_EPS, ppos1)
+        if ppos2 is None:
+            ppos2, lam2 = self._hp_params_from_mean_sd(mu2, sd2)
+        else:
+            lam2 = mu2 / max(_EPS, ppos2)
+        x1 = self.rhp(n, ppos1, lam1, rng=self.rng)
+        x2 = self.rhp(n, ppos2, lam2, rng=self.rng)
+        return x1, x2
 
+    # NEW: ZIG generator
+    def gen_zi_gamma(
+        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
+        pi1: float = 0.2, pi2: float = 0.2
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        k1, th1 = self._zig_params_from_overall(mu1, sd1, pi1)
+        k2, th2 = self._zig_params_from_overall(mu2, sd2, pi2)
+        x1 = self.rzig(n, pi1, k1, th1, rng=self.rng)
+        x2 = self.rzig(n, pi2, k2, th2, rng=self.rng)
+        return x1, x2
+
+    # NEW: ZIB generator
+    def gen_zi_beta(
+        self, n: int, mu1: float, sd1: float, mu2: float, sd2: float, *,
+        pi1: float = 0.2, pi2: float = 0.2
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        a1, b1 = self._zib_params_from_overall(mu1, sd1, pi1)
+        a2, b2 = self._zib_params_from_overall(mu2, sd2, pi2)
+        x1 = self.rzib(n, pi1, a1, b1, rng=self.rng)
+        x2 = self.rzib(n, pi2, a2, b2, rng=self.rng)
+        return x1, x2
+
+    # ---------- unified generator router ----------
+    def generator(
+        self,
+        kind: str,
+    ) -> Callable[..., Tuple[np.ndarray, np.ndarray]]:
+        """
+        kind ∈ {"ln","lognormal","ziln","hln","zip","hp","zig","zi_gamma","zib","zi_beta"}.
+        """
+        kind = kind.lower()
+        if kind in {"ln", "lognormal"}:
+            return self.gen_lognormal
+        if kind == "ziln":
+            return self.gen_ziln
+        if kind == "hln":
+            return self.gen_hln
+        if kind == "zip":
+            return self.gen_zip
+        if kind == "hp":
+            return self.gen_hp
+        if kind in {"zig", "zi_gamma"}:
+            return self.gen_zi_gamma
+        if kind in {"zib", "zi_beta"}:
+            return self.gen_zi_beta
+        raise ValueError(
+            "Unknown kind. Use one of: 'ln','lognormal','ziln','hln','zip','hp','zig','zi_gamma','zib','zi_beta'."
+        )
+
+    # ---------- batch simulation ----------
     def simulate_pairs(
         self,
         generator: Callable[..., Tuple[np.ndarray, np.ndarray]],
@@ -177,17 +348,13 @@ class DistSimLab:
         mu1: float, sd1: float, mu2: float, sd2: float,
         **gen_kwargs
     ) -> List[Tuple[np.ndarray, np.ndarray]]:
-        """
-        Create a list of (x_treat, x_ctrl) pairs. Keep them to reuse across analyses.
-        """
         pairs = []
         for _ in range(sims):
             x_t, x_c = generator(n, mu1, sd1, mu2, sd2, **gen_kwargs)
             pairs.append((x_t, x_c))
         return pairs
 
-    # ---------- ATE test from samples (no re-simulation) ----------
-
+    # ---------- OLS ATE test from samples (no re-simulation) ----------
     @staticmethod
     def reject_rate_ate_from_samples(
         samples_or_xtreat: Union[Iterable[Tuple[ArrayLike, ArrayLike]], np.ndarray],
@@ -195,29 +362,6 @@ class DistSimLab:
         alpha: float = 0.05,
         return_details: bool = False
     ):
-        """
-        Compute rejection rate for H0: beta1 = 0 in y = b0 + b1*T (OLS),
-        **without** simulating. FIRST sample is treatment (T=1), second control (T=0).
-
-        Parameters
-        ----------
-        samples_or_xtreat :
-            Either:
-              (A) iterable of pairs [(x_treat, x_ctrl), ...] OR
-              (B) 2D array of shape (sims, n_treat) containing all treatment draws.
-        xctrl :
-            If (B), a 2D array (sims, n_ctrl) with control draws. Else None.
-        alpha :
-            Two-sided significance level.
-        return_details :
-            If True, also returns dict with p-values and failure count.
-
-        Returns
-        -------
-        rate : float
-            Fraction of reps with p < alpha.
-        details : dict (optional)
-        """
         # Normalize inputs
         if xctrl is None:
             pairs_iter = samples_or_xtreat  # iterable of (x_t, x_c)
@@ -261,15 +405,12 @@ class DistSimLab:
             return rate, {"pvalues": np.array(pvals), "n_fail": n_fail, "n": total}
         return rate
 
-    # ---------- Visualization (from existing samples) ----------
-
+    # ---------- Visualization ----------
     @staticmethod
     def plot_histograms_from_samples(
         x_treat: ArrayLike, x_ctrl: ArrayLike, bins: int = 50,
         title: Optional[str] = None, log_scale: bool = False
     ):
-        """Overlaid histograms (with KDE) using pre-generated samples."""
-        sns.set(style="whitegrid")
         plt.figure(figsize=(8, 5))
         sns.histplot(x_treat, bins=bins, alpha=0.4, kde=True, label="Treatment")
         sns.histplot(x_ctrl,  bins=bins, alpha=0.4, kde=True, label="Control")
@@ -283,15 +424,19 @@ class DistSimLab:
         plt.show()
 
     @staticmethod
+    def plot_histogram_from_samples(
+        x_treat: ArrayLike, x_ctrl: ArrayLike, bins: int = 50,
+        title: Optional[str] = None, log_scale: bool = False
+    ):
+        DistSimLab.plot_histograms_from_samples(x_treat, x_ctrl, bins, title, log_scale)
+
+    @staticmethod
     def plot_ecdfs_from_samples(
         x_treat: ArrayLike, x_ctrl: ArrayLike,
         title: Optional[str] = None, log_scale: bool = False
     ):
-        """Empirical CDFs using pre-generated samples."""
-        sns.set(style="whitegrid")
         plt.figure(figsize=(8, 5))
         if log_scale:
-            # Avoid taking log of zeros; add small epsilon
             eps = 1e-12
             x_treat = np.asarray(x_treat)
             x_ctrl = np.asarray(x_ctrl)
@@ -314,8 +459,6 @@ class DistSimLab:
         x_treat: ArrayLike, x_ctrl: ArrayLike,
         title: Optional[str] = None, log_scale: bool = False
     ):
-        """KDE overlay using pre-generated samples."""
-        sns.set(style="whitegrid")
         plt.figure(figsize=(8, 5))
         if log_scale:
             eps = 1e-12
@@ -333,6 +476,7 @@ class DistSimLab:
         plt.tight_layout()
         plt.show()
 
+    # ---------- Power & sample size scans ----------
     def power_vs_effect(
         self,
         generator,
@@ -351,48 +495,6 @@ class DistSimLab:
         ax=None,
         label: Optional[str] = None,
     ):
-        """
-        Power as a function of the difference in means between groups (alt hypothesis),
-        holding sample size n fixed.
-
-        Parameters
-        ----------
-        generator : callable
-            One of the lab's generators (e.g. self.gen_lognormal / self.gen_zi_lognormal / self.gen_zip).
-        n : int
-            Sample size per group.
-        sims : int
-            Number of simulated replications per effect value.
-        mu1 : float
-            Baseline mean for control.
-        sd1, sd2 : float
-            Overall SDs (linear space). For ZI families these are *overall* SDs.
-        effect_grid : iterable[float]
-            Grid of effect sizes to test. Meaning depends on `effect_mode`.
-        alpha : float
-            Size of the ATE test (two-sided).
-        target : float
-            Target power (default 0.80). Dashed line drawn at 1 - target for β.
-        effect_mode : {"additive","ratio"}
-            - "additive": sets mu2 = mu1 + delta
-            - "ratio":    sets mu2 = mu1 * delta  (delta > 0)
-        gen_kwargs : dict
-            Extra kwargs passed to generator (e.g., {'pi1':0.2, 'pi2':0.2}).
-        plot : bool
-            If True, plot Type II error (1 - power) vs effect.
-        ax : matplotlib Axes
-            Optional axes to draw on.
-        label : str
-            Optional label for legend.
-
-        Returns
-        -------
-        dict with:
-            'effect' (np.ndarray), 'power' (np.ndarray),
-            'type2' (np.ndarray), 'alpha', 'target'
-        """
-
-
         gen_kwargs = gen_kwargs or {}
         effects = np.asarray(list(effect_grid), dtype=float)
         powers = []
@@ -407,7 +509,6 @@ class DistSimLab:
             else:
                 raise ValueError("effect_mode must be 'additive' or 'ratio'.")
 
-
             pairs = self.simulate_pairs(
                 generator=generator,
                 sims=sims, n=n,
@@ -420,26 +521,22 @@ class DistSimLab:
         powers = np.asarray(powers)
         type2 = 1.0 - powers  # β
 
-        if effect_mode == 'additive':
-            pass
-        elif effect_mode=='ratio':
-            effects = effects - 1
+        x_for_plot = effects.copy()
+        if effect_mode == "ratio":
+            x_for_plot = x_for_plot - 1  # show as lift above baseline
+
         if plot:
             if ax is None:
                 _, ax = plt.subplots(figsize=(12, 6))
-            ax.plot(effects, powers, marker="o", linewidth=1.5,
+            ax.plot(x_for_plot, powers, marker="o", linewidth=1.5,
                     label=label or f"{generator.__name__} (n={n})")
-            ax.axhline(target, linestyle="--", linewidth=1.25, label=f"Beta={target:.2f}")
-            ax.set_xlabel("Effect size (difference in means)" if effect_mode=="additive"
-                          else "Effect ratio (lift)")
+            ax.axhline(target, linestyle="--", linewidth=1.25, label=f"Power target = {target:.2f}")
+            ax.set_xlabel("Effect size (Δ mean)" if effect_mode == "additive" else "Effect ratio (lift - 1)")
             ax.set_ylabel("Power")
             ax.set_title(f"Power vs effect (alpha={alpha:.2f}, n={n})")
-            #ax.set_ylim(0, 1)
             ax.grid(True, alpha=0.25)
             ax.legend()
             plt.tight_layout()
-
-            
 
         return {
             "effect": effects,
@@ -448,7 +545,6 @@ class DistSimLab:
             "alpha": float(alpha),
             "target": float(target),
         }
-
 
     def min_n_for_power(
         self,
@@ -467,40 +563,6 @@ class DistSimLab:
         ax=None,
         label: Optional[str] = None,
     ):
-        """
-        Smallest sample size per group that achieves target power for a fixed alternative.
-
-        Parameters
-        ----------
-        generator : callable
-            One of the lab's generators.
-        sims : int
-            Replications per n.
-        mu1, sd1, mu2, sd2 : float
-            Parameters defining the alternative (μ2 ≠ μ1) and dispersions.
-        n_grid : iterable[int] or tuple
-            If iterable: e.g., range(10, 201, 10). If tuple(len 2 or 3): (start, stop[, step]).
-        alpha : float
-            Size of the test (two-sided).
-        target : float
-            Target power (default 0.80).
-        gen_kwargs : dict
-            Extra kwargs for generator (e.g., {'pi1':0.2, 'pi2':0.2}).
-        plot : bool
-            If True, plot power vs n and mark n*.
-        ax : matplotlib Axes
-            Optional axes to draw on.
-        label : str
-            Optional label for legend.
-
-        Returns
-        -------
-        dict with:
-          'n' (np.ndarray), 'power' (np.ndarray),
-          'alpha', 'target', 'n_star' (int or None)
-        """
-
-
         # Normalize n_grid to a list of ints
         if isinstance(n_grid, tuple):
             if len(n_grid) == 2:
@@ -545,7 +607,6 @@ class DistSimLab:
             ax.set_xlabel("Sample size per group (n)")
             ax.set_ylabel(f"Power (alpha={alpha:.2f})")
             ax.set_title("Power vs sample size")
-            #ax.set_ylim(0, 1)
             ax.grid(True, alpha=0.25)
             ax.legend()
             plt.tight_layout()
@@ -557,4 +618,3 @@ class DistSimLab:
             "target": float(target),
             "n_star": n_star,
         }
-
